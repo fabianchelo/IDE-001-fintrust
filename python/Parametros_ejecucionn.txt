@@ -1,0 +1,10 @@
+gcloud functions deploy fintrust-analytics-refresher \
+    --gen2 \
+    --runtime=python310 \
+    --region=us-central1 \
+    --source=. \
+    --entry-point=run_fintrust_pipeline \
+    --trigger-http \
+    --no-allow-unauthenticated \
+    --memory=256Mi \
+    --project=ceiba-test-493721

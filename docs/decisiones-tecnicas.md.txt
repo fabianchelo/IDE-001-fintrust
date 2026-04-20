@@ -1,0 +1,62 @@
+# Decisiones Técnicas: Proyecto FinTrust (IDE-001)
+
+Este documento detalla las definiciones arquitectónicas y técnicas adoptadas para el procesamiento de la cartera de créditos en el proyecto `ceiba-test-493721`.
+
+Arquitectura estrella de tablas involucradas:
+
+       +-----------------------+
+       |     dim_customers     |
+       +-----------------------+
+       | customer_id (PK)      | <----------+
+       | full_name             |            |
+       | city                  |            |
+       | segment               |            |
+       +-----------------------+            |
+                                            |
+       +-----------------------+      +-----+----------------+      +-----------------------+
+       |       dim_loans       |      |    fact_payments     |      |   dim_installments    |
+       +-----------------------+      +----------------------+      +-----------------------+
+       | loan_id (PK)          | <--- | payment_id (PK)      | ---> | installment_id (PK)   |
+       | product_type          |      | customer_id (FK)     |      | installment_number    |
+       | loan_status           |      | loan_id (FK)         |      | due_date              |
+       | principal_amount      |      | installment_id (FK)  |      | installment_status    |
+       +-----------------------+      | date_key (FK)        |      +-----------------------+
+                                      | payment_amount       |
+                                      | payment_channel      |
+                                      | payment_status       |
+                                      +---------+------------+
+
+## 1. Arquitectura de Datos
+Se ha optado por una arquitectura de tres capas dentro de BigQuery para garantizar la trazabilidad:
+- **Raw (Ingesta):** Tablas crudas fiel reflejo de la fuente.
+- **Staging (Estandarización):** Capa de limpieza donde se aplican transformaciones preventivas.
+- **Analytics (Consumo):** Capa final donde reside `fct_portfolio_installments`.
+
+## 2. Estrategias de Limpieza Preventiva (Data Quality)
+Para mitigar inconsistencias desde la fuente, se implementaron técnicas de SQL avanzado en la capa de Staging:
+- **Reconstrucción de Cuotas (Ventaneo):** En casos donde el número de cuota (`installment_number`) llega nulo o inconsistente, se implementó una función de ventana `ROW_NUMBER() OVER(PARTITION BY loan_id ORDER BY due_date)`. 
+    - *Razón:* Esto garantiza que cada crédito tenga una secuencia lógica de pagos basada en su fecha de vencimiento, independientemente de errores en el sistema de origen.
+- **Deduplicación Primaria:** Se filtran registros duplicados en la ingesta usando `QUALIFY ROW_NUMBER() = 1`, asegurando que cada `installment_id` sea único antes de llegar a la capa analítica.
+- Ademas en campos string se realizan funciones de trim, initcap para e caso de nombres y coalesce para manejar nulos. 
+
+## 3. Estrategia de Transformación SQL (Capa Analytics)
+- **Agregación de Pagos:** Se utiliza una CTE (`payments_agg`) para consolidar el recaudo por cuota, evitando la duplicidad de registros.
+- **Cálculo de Estados Dinámicos:** El estado (`PAID`, `DELINQUENT`, `DUE`) se recalcula en cada ejecución comparando `total_paid` vs `total_due` y la `due_date` vs `snapshot_date`.
+- **Tratamiento de Saldos:** Se aplica la función `GREATEST` para asegurar que el saldo pendiente nunca sea negativo por sobrepagos.
+
+## 4. Estrategia de Automatización (Python + Cloud Functions)
+- **Orquestador:** Cloud Function (Gen 2) en Python 3.10.
+- **Validación de Ejecución (Idempotencia):** El script realiza un check previo comparando el `MAX(payment_date)` en Staging vs el `MAX(snapshot_date)` en Analytics.
+    - *Beneficio:* Ahorro de costos al omitir ejecuciones si no hay información nueva para procesar.
+- **Método de Carga:** Uso de `INSERT INTO` para mantener la trazabilidad histórica diaria (fotos de cartera).
+
+## 5. Particionamiento y Rendimiento
+- **Columna de Partición:** `snapshot_date`. 
+- **Decisión:** Optimiza el escaneo de datos para consultas de series de tiempo y facilita el borrado/re-proceso de días específicos sin afectar el resto de la tabla.
+
+## 6. Seguridad y Permisos
+- **Identidad:** Uso de Service Account con rol `BigQuery Data Editor`.
+- **Seguridad:** Función configurada como privada, permitiendo llamadas exclusivas desde Cloud Scheduler mediante tokens OIDC.
+
+## 7. Riesgos Identificados
+- **Dependencia de Staging:** Si la limpieza preventiva (ventaneo) detecta un crédito con fechas de vencimiento duplicadas, la secuencia de cuotas podría alterarse. Se recomienda monitorear alertas de calidad en origen.
